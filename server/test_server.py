@@ -169,9 +169,22 @@ class Rejection(unittest.TestCase):
 
     def test_expired_cookies_say_so(self):
         message, _hint, _ = fetcher._diagnose(
-            "instagram.com", ["gallery-dl: HTTP 429 rate-limit"], had_cookies=True
+            "instagram.com", ["gallery-dl: [instagram][error] Login required"], had_cookies=True
         )
         self.assertIn("expired", message.lower())
+
+    def test_a_rate_limit_is_not_called_an_expired_login(self):
+        for err in ("gallery-dl: HTTP 429 rate-limit",
+                    "gallery-dl: [instagram][error] HttpError: '429 Too Many Requests' for 'https://www.instagram.com/api/v1/media/1/info/'",
+                    "yt-dlp: ERROR: [Instagram] C1: Please wait a few minutes before you try again."):
+            message, hint, _ = fetcher._diagnose("instagram.com", [err], had_cookies=True)
+            self.assertIn("rate-limiting", message, err)
+            self.assertIn("Instagram", message)
+            self.assertNotIn("expired", message.lower())
+            self.assertIn("Wait", hint)
+
+    def test_a_429_inside_an_id_is_not_a_rate_limit(self):
+        self.assertFalse(fetcher._rate_limited("yt-dlp: ERROR: [youtube] ab429cd: Video unavailable"))
 
     def test_youtube_bot_gate_is_not_called_private(self):
         """The real error from a datacenter IP, on a public video."""
@@ -408,6 +421,44 @@ class Store(unittest.TestCase):
             self.assertIsNone(store.get(token))
 
 
+class RateLimitAndCancellation(unittest.TestCase):
+    def test_gallerydl_fails_fast_on_429(self):
+        with mock.patch.object(fetcher, "_run") as run, tempfile.TemporaryDirectory() as tmp:
+            run.return_value = mock.Mock(stderr="", stdout="")
+            fetcher._run_gallerydl("https://www.instagram.com/p/x/", tmp, None, 40, 60)
+            cmd = run.call_args[0][0]
+        self.assertIn("sleep-429=0", cmd)
+
+    def test_a_rate_limit_does_not_fall_through_to_the_other_extractor(self):
+        limited = "[instagram][error] HttpError: '429 Too Many Requests' for 'https://www.instagram.com/'"
+        with mock.patch.object(fetcher, "_run_gallerydl", return_value=([], limited)), \
+             mock.patch.object(fetcher, "_run_ytdlp") as ytdlp, \
+             tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(fetcher.ResolveError) as caught:
+                fetcher.resolve("https://www.instagram.com/p/abc/", tmp)
+        ytdlp.assert_not_called()
+        self.assertIn("rate-limiting", caught.exception.message)
+
+    def test_cancel_stops_the_process_and_its_children(self):
+        cancel = threading.Event()
+        threading.Timer(0.5, cancel.set).start()
+        started = time.monotonic()
+        # The shell starts a grandchild that would hold the pipe open.
+        with self.assertRaises(fetcher.Cancelled):
+            fetcher._run(["sh", "-c", "sleep 30 & sleep 30"], timeout=60, cancel=cancel)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_timeout_stops_children_too(self):
+        started = time.monotonic()
+        with self.assertRaises(fetcher.subprocess.TimeoutExpired):
+            fetcher._run(["sh", "-c", "sleep 30 & sleep 30"], timeout=1)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_output_is_still_returned(self):
+        proc = fetcher._run(["sh", "-c", "echo out; echo err >&2; exit 3"], timeout=10)
+        self.assertEqual((proc.stdout.strip(), proc.stderr.strip(), proc.returncode), ("out", "err", 3))
+
+
 class SlowResolveKeepsTheConnectionAlive(unittest.TestCase):
     """The phone gives up on a connection that sends nothing for a while
     ("The request timed out."). A slow download must not look like that."""
@@ -455,6 +506,29 @@ class SlowResolveKeepsTheConnectionAlive(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["count"], 1)
         self.assertIn("/f/", payload["files"][0]["url"])
+
+    def test_a_client_that_gives_up_frees_its_slot(self):
+        seen = {}
+
+        def hangs(url, workdir, cancel=None, **kwargs):
+            seen["cancel"] = cancel
+            cancel.wait(30)
+            raise fetcher.Cancelled()
+
+        with mock.patch.object(self.app, "resolve", hangs):
+            with self.assertRaises(TimeoutError):
+                self._post(b"https://example.com/v", read_timeout=0.1)
+            # The phone is gone; the next keepalive write notices and cancels.
+            for _ in range(50):
+                if seen.get("cancel") is not None and seen["cancel"].is_set():
+                    break
+                time.sleep(0.1)
+        self.assertTrue(seen["cancel"].is_set())
+        for _ in range(20):
+            if self.app.SLOTS._value == self.app.CONCURRENCY:
+                break
+            time.sleep(0.1)
+        self.assertEqual(self.app.SLOTS._value, self.app.CONCURRENCY)
 
     def test_a_failure_is_reported_in_the_body(self):
         def fails(url, workdir, **kwargs):

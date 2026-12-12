@@ -38,7 +38,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from fetcher import ResolveError, resolve  # noqa: E402
+from fetcher import Cancelled, ResolveError, resolve  # noqa: E402
 from store import CookieJar, PreparedStore, load_or_create_token, read_json_body  # noqa: E402
 
 DATA_DIR = os.environ.get("GETIT_DATA", "/var/lib/get-it")
@@ -349,10 +349,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
         outcome: dict = {}
+        cancel = threading.Event()
 
         def run() -> None:
             try:
-                outcome.update(self._resolve_job(url, prefer, max_height, base))
+                outcome.update(self._resolve_job(url, prefer, max_height, base, cancel))
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
                 outcome.update({"ok": False, "error": "Server error. Check the service log."})
@@ -367,17 +368,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b" ")
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
-                # The phone gave up. The job finishes on its own thread and
-                # frees its slot; its files expire with the store's TTL.
+                # The phone gave up. Stop the download so its slot is free
+                # for the retry, instead of making the retry queue behind it.
+                cancel.set()
                 return
 
         self.wfile.write(json.dumps(outcome, indent=1).encode("utf-8"))
         self.wfile.flush()
 
-    def _resolve_job(self, url: str, prefer: str, max_height: int, base: str) -> dict:
+    def _resolve_job(self, url: str, prefer: str, max_height: int, base: str,
+                     cancel: threading.Event | None = None) -> dict:
         """Wait for a slot, download, convert. Returns the response body."""
+        cancel = cancel or threading.Event()
         workdir = STORE.workdir()
-        acquired = SLOTS.acquire(timeout=600)
+        deadline = time.monotonic() + 600
+        acquired = False
+        while not cancel.is_set() and time.monotonic() < deadline:
+            if SLOTS.acquire(timeout=1):
+                acquired = True
+                break
         if not acquired:
             shutil.rmtree(workdir, ignore_errors=True)
             return {"ok": False, "error": "The server is busy with other downloads.",
@@ -392,7 +401,12 @@ class Handler(BaseHTTPRequestHandler):
                 max_items=MAX_ITEMS,
                 cookies_for=COOKIES.lookup,
                 timeout=JOB_TIMEOUT,
+                cancel=cancel,
             )
+        except Cancelled:
+            shutil.rmtree(workdir, ignore_errors=True)
+            sys.stderr.write(f"resolve cancelled, client went away: {url}\n")
+            return {"ok": False, "error": "Cancelled: the phone stopped waiting."}
         except ResolveError as err:
             shutil.rmtree(workdir, ignore_errors=True)
             return {"ok": False, "error": err.message, "hint": err.hint, "detail": err.detail}

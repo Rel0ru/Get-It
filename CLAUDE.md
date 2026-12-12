@@ -31,5 +31,9 @@ CI (`.github/workflows/deploy.yml`) runs all of these on every PR and push.
   `GETIT_KEEPALIVE` seconds, then the JSON. iOS Shortcuts abandons a silent
   connection with "The request timed out.", so never make that endpoint hold
   the response until the work is done. Errors are `ok: false` in the body.
+- A job is cancelled (whole process group killed) when the client goes away,
+  so abandoned requests do not hold one of the `GETIT_CONCURRENCY` slots.
+- gallery-dl runs with `-o sleep-429=0`: a 429 fails at once and is reported
+  as a rate limit, never as an expired login, and is not retried via yt-dlp.
 - Failures never return a file, so an error page cannot land in Photos.
 - Messages in `ResolveError` are shown on a phone: short, actionable.

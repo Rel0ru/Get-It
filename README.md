@@ -183,6 +183,13 @@ showed up as **"The request timed out."** in Shortcuts. Leading spaces are
 valid JSON, so the Shortcut is unchanged. The cost: success and failure share
 the `200` status. Read `ok`. The Shortcut does that anyway.
 
+If the phone stops waiting, the box notices on its next keepalive write and
+kills the download, so the retry does not queue behind it. When Instagram
+answers `429 Too Many Requests`, which it starts doing after a run of
+downloads, the box reports "Instagram is rate-limiting this server" at once.
+It does not retry with gallery-dl's default 60-second backoff, and it does
+not repeat the request with yt-dlp, which would only extend the limit.
+
 ---
 
 ## What it does, measured
