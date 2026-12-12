@@ -49,7 +49,10 @@ say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 
 say "Installing system packages"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
+# One broken third-party source (a stale cloud-sdk line, for one) makes
+# apt-get update exit non-zero even when the Ubuntu archives refreshed fine,
+# and set -e would stop the whole install there.
+apt-get update -qq || echo "  !! apt-get update reported errors (above); continuing with what it fetched."
 apt-get install -y -qq python3 python3-venv python3-pip ffmpeg curl ca-certificates >/dev/null
 
 say "Creating service user and directories"

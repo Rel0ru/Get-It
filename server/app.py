@@ -167,7 +167,7 @@ def page(title: str, body: str) -> bytes:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "GetIt/3.0"
+    server_version = "GetIt/4.0"
     protocol_version = "HTTP/1.1"
 
     # ---------------- plumbing ----------------
@@ -246,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
 
         if path == "/health":
-            self._json(200, {"ok": True, "service": "get-it", "version": 3, "tools": installed()})
+            self._json(200, {"ok": True, "service": "get-it", "version": 4, "keepalive": KEEPALIVE, "tools": installed()})
             return
 
         if path.startswith("/f/"):
