@@ -596,7 +596,8 @@ def _diagnose(host: str, errors: list[str], had_cookies: bool) -> tuple[str, str
         return (
             f"{site} is rate-limiting this server.",
             "Too many downloads in a short time. Wait a while before the next one; "
-            "retrying straight away keeps the limit in place.",
+            "retrying straight away keeps the limit in place. If it still fails after an hour, "
+            "sign in again at /login: a flagged login can also get 429s.",
             detail,
         )
 
