@@ -51,6 +51,9 @@ JOB_TIMEOUT = int(os.environ.get("GETIT_TIMEOUT", "900"))
 # Two at a time keeps a shared box responsive; a third request waits rather
 # than turning every download slow.
 CONCURRENCY = int(os.environ.get("GETIT_CONCURRENCY", "2"))
+# Seconds between the spaces /api/resolve sends while a download runs, so
+# the phone and the relay in front of the box never see an idle connection.
+KEEPALIVE = float(os.environ.get("GETIT_KEEPALIVE", "10"))
 
 os.makedirs(DATA_DIR, exist_ok=True)
 TOKEN = os.environ.get("GETIT_TOKEN") or load_or_create_token(os.path.join(DATA_DIR, "token"))
@@ -327,13 +330,58 @@ class Handler(BaseHTTPRequestHandler):
                              "hint": "POST the link as the body, or as {\"url\": \"...\"}."})
             return
 
+        # Send the status line now and the JSON when it is ready, with a
+        # space every few seconds in between. A download plus an iOS
+        # re-encode routinely takes longer than the phone will wait on a
+        # silent connection: Shortcuts gives up with "The request timed
+        # out." while the box is still working. Leading whitespace is valid
+        # JSON, so the Shortcut parses the result exactly as before. The
+        # cost is that failures can no longer be told apart by status code;
+        # they say so in "ok" and "error", which is what the Shortcut reads.
+        base = self._base_url()
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.flush()
+
+        outcome: dict = {}
+
+        def run() -> None:
+            try:
+                outcome.update(self._resolve_job(url, prefer, max_height, base))
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+                outcome.update({"ok": False, "error": "Server error. Check the service log."})
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        while True:
+            worker.join(KEEPALIVE)
+            if not worker.is_alive():
+                break
+            try:
+                self.wfile.write(b" ")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                # The phone gave up. The job finishes on its own thread and
+                # frees its slot; its files expire with the store's TTL.
+                return
+
+        self.wfile.write(json.dumps(outcome, indent=1).encode("utf-8"))
+        self.wfile.flush()
+
+    def _resolve_job(self, url: str, prefer: str, max_height: int, base: str) -> dict:
+        """Wait for a slot, download, convert. Returns the response body."""
         workdir = STORE.workdir()
         acquired = SLOTS.acquire(timeout=600)
         if not acquired:
             shutil.rmtree(workdir, ignore_errors=True)
-            self._json(503, {"ok": False, "error": "The server is busy with other downloads.",
-                             "hint": "Try again in a moment."})
-            return
+            return {"ok": False, "error": "The server is busy with other downloads.",
+                    "hint": "Try again in a moment."}
 
         try:
             result = resolve(
@@ -347,17 +395,14 @@ class Handler(BaseHTTPRequestHandler):
             )
         except ResolveError as err:
             shutil.rmtree(workdir, ignore_errors=True)
-            self._json(422, {"ok": False, "error": err.message, "hint": err.hint, "detail": err.detail})
-            return
+            return {"ok": False, "error": err.message, "hint": err.hint, "detail": err.detail}
         except Exception:  # noqa: BLE001
             traceback.print_exc()
             shutil.rmtree(workdir, ignore_errors=True)
-            self._json(500, {"ok": False, "error": "The downloader crashed. Check the service log."})
-            return
+            return {"ok": False, "error": "The downloader crashed. Check the service log."}
         finally:
             SLOTS.release()
 
-        base = self._base_url()
         files = []
         for item in result.files:
             token = STORE.add(item.path, item.filename, item.kind)
@@ -375,7 +420,7 @@ class Handler(BaseHTTPRequestHandler):
         notes = list(result.notes)
         notes += [f"{f['filename']}: {f['converted']}" for f in files if f["converted"]]
 
-        self._json(200, {
+        return {
             "ok": True,
             "title": result.title,
             "via": result.source,
@@ -385,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
             # Convenience for a one-file Shortcut that does not want a loop.
             "best": files[0]["url"] if files else "",
             "notes": notes,
-        })
+        }
 
     def _serve_file(self, path: str) -> None:
         parts = path.split("/", 3)

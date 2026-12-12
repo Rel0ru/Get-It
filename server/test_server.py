@@ -11,11 +11,16 @@ that holds a live session.
 from __future__ import annotations
 
 import http.cookiejar
+import json
 import os
 import sys
 import tempfile
 import shutil
+import threading
+import time
 import unittest
+import urllib.request
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -401,6 +406,66 @@ class Store(unittest.TestCase):
             token = store.add(path, "f.mp4", "video")
             os.remove(path)
             self.assertIsNone(store.get(token))
+
+
+class SlowResolveKeepsTheConnectionAlive(unittest.TestCase):
+    """The phone gives up on a connection that sends nothing for a while
+    ("The request timed out."). A slow download must not look like that."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        os.environ["GETIT_DATA"] = cls.tmp
+        os.environ["GETIT_TOKEN"] = "test-token"
+        import app  # noqa: E402  imported here so it uses the temp data dir
+        cls.app = app
+        app.KEEPALIVE = 0.3
+        cls.server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _post(self, body: bytes, read_timeout: float) -> dict:
+        request = urllib.request.Request(
+            self.base + "/api/resolve", data=body, method="POST",
+            headers={"Authorization": "Bearer test-token"},
+        )
+        # urlopen's timeout applies to each socket read, the same idle
+        # timeout URLSession applies on the phone.
+        with urllib.request.urlopen(request, timeout=read_timeout) as response:
+            self.assertEqual(response.status, 200)
+            return json.loads(response.read())
+
+    def test_a_job_longer_than_the_client_idle_timeout_still_answers(self):
+        def slow(url, workdir, **kwargs):
+            time.sleep(2.0)
+            path = os.path.join(workdir, "clip.mp4")
+            with open(path, "wb") as handle:
+                handle.write(b"x" * 10)
+            item = fetcher.MediaFile(path=path, kind="video", filename="clip.mp4", bytes=10)
+            return fetcher.ResolveResult(title="t", source="yt-dlp", files=[item])
+
+        with mock.patch.object(self.app, "resolve", slow):
+            payload = self._post(b"https://example.com/v", read_timeout=1.0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["count"], 1)
+        self.assertIn("/f/", payload["files"][0]["url"])
+
+    def test_a_failure_is_reported_in_the_body(self):
+        def fails(url, workdir, **kwargs):
+            time.sleep(1.0)
+            raise fetcher.ResolveError("Nothing downloadable was found at that link.", "hint", "detail")
+
+        with mock.patch.object(self.app, "resolve", fails):
+            payload = self._post(b"https://example.com/v", read_timeout=0.8)
+        self.assertFalse(payload["ok"])
+        self.assertIn("Nothing downloadable", payload["error"])
+        self.assertNotIn("files", payload)
 
 
 if __name__ == "__main__":

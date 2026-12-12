@@ -176,6 +176,13 @@ request body — the last is what makes the Shortcut one action instead of
 three. Failures return a readable `error` and `hint` and **never** a file,
 so a login wall cannot end up in your camera roll as a `.mp4`.
 
+It answers `200` straight away and sends a space every 10 seconds
+(`GETIT_KEEPALIVE`) until the result is ready. A download plus a re-encode
+often takes longer than the phone will wait on a silent connection, which
+showed up as **"The request timed out."** in Shortcuts. Leading spaces are
+valid JSON, so the Shortcut is unchanged. The cost: success and failure share
+the `200` status. Read `ok`. The Shortcut does that anyway.
+
 ---
 
 ## What it does, measured
@@ -213,6 +220,19 @@ Honest expectations for the rest:
 
 ## Maintenance
 
+Updating the service code. Merging to `main` only redeploys the status
+Worker; the box runs its own copy in `/opt/get-it`:
+
+```bash
+cd ~/Get-It && git pull && sudo bash server/install.sh --with-login
+```
+
+(Tailscale is already set up, so `--tailscale` is not needed again.)
+
+If the Shortcut still says "The request timed out.", the relay in front of
+the box is holding the keepalive spaces back. Check that the box is answering
+with `curl https://YOUR-HOSTNAME/health`.
+
 The one thing that matters: platforms change their players, and yt-dlp
 tracks those changes. `install.sh` adds a systemd timer that updates
 yt-dlp and gallery-dl weekly and restarts the service. If a site stops
@@ -231,9 +251,9 @@ server/fetcher.py      yt-dlp + gallery-dl orchestration, iOS-safe conversion
 server/store.py        prepared-file handles with a TTL, and the cookie jar
 server/metalogin.py    headless browser sign-in for Instagram / Facebook
 server/install.sh      one-command install, systemd units, weekly updater
-server/test_server.py  23 unit tests, no network
+server/test_server.py  unit tests, no network
 src/index.ts           the status Worker
-test/                  9 Worker tests
+test/                  Worker tests
 ```
 
 Only use it on media you have the right to keep.
