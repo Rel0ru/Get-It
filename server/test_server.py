@@ -530,6 +530,17 @@ class SlowResolveKeepsTheConnectionAlive(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(self.app.SLOTS._value, self.app.CONCURRENCY)
 
+    def test_every_outcome_is_logged(self):
+        line = self.app._outcome_line("https://www.instagram.com/p/x/", {
+            "ok": False, "error": "Instagram is rate-limiting this server.",
+            "detail": "gallery-dl: [instagram][error] HttpError: '429 Too Many Requests'\n for x"}, 3.2)
+        self.assertIn("FAILED", line)
+        self.assertIn("429 Too Many Requests", line)
+        self.assertIn("instagram.com/p/x", line)
+        self.assertNotIn("\n", line)
+        ok = self.app._outcome_line("u", {"ok": True, "via": "gallery-dl", "count": 2, "kinds": ["image"]}, 9)
+        self.assertTrue(ok.startswith("resolve ok 9s via gallery-dl 2 image"))
+
     def test_a_failure_is_reported_in_the_body(self):
         def fails(url, workdir, **kwargs):
             time.sleep(1.0)

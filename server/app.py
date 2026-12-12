@@ -166,6 +166,15 @@ def page(title: str, body: str) -> bytes:
     ).encode("utf-8")
 
 
+def _outcome_line(url: str, outcome: dict, seconds: float) -> str:
+    """One journal line per resolve: what was asked, what came of it."""
+    if outcome.get("ok"):
+        kinds = ",".join(outcome.get("kinds") or [])
+        return f"resolve ok {seconds:.0f}s via {outcome.get('via')} {outcome.get('count')} {kinds} <- {url}"
+    detail = " ".join(str(outcome.get("detail") or "").split())[:400]
+    return f"resolve FAILED {seconds:.0f}s: {outcome.get('error')} <- {url}" + (f" | {detail}" if detail else "")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "GetIt/4.0"
     protocol_version = "HTTP/1.1"
@@ -352,11 +361,15 @@ class Handler(BaseHTTPRequestHandler):
         cancel = threading.Event()
 
         def run() -> None:
+            started = time.monotonic()
             try:
                 outcome.update(self._resolve_job(url, prefer, max_height, base, cancel))
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
                 outcome.update({"ok": False, "error": "Server error. Check the service log."})
+            # The access line says 200 for every request now that the status
+            # goes out before the work, so the outcome is logged here.
+            sys.stderr.write(_outcome_line(url, outcome, time.monotonic() - started) + "\n")
 
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
