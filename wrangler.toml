@@ -7,4 +7,4 @@ workers_dev = true
 # This Worker only pings it for a status light; the Shortcut talks to the box
 # directly, so leaving this empty costs nothing but the status light.
 [vars]
-BOX_URL = 'https://ampere-vm-standard-a1-flex-relo.getit.tail21fb93.ts.net'
+BOX_URL = 'https://getit.tail21fb93.ts.net'

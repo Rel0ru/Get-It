@@ -22,6 +22,7 @@ import secrets
 import shutil
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 
 
@@ -127,10 +128,12 @@ class PreparedStore:
         def loop() -> None:
             while True:
                 time.sleep(every)
+                # Anything but OSError used to end this thread for good,
+                # silently, and the work directory then only ever grew.
                 try:
                     self.sweep()
-                except OSError:
-                    pass
+                except Exception:  # noqa: BLE001
+                    traceback.print_exc()
 
         threading.Thread(target=loop, daemon=True, name="sweeper").start()
 

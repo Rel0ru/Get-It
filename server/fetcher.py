@@ -26,7 +26,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
+import time
 import tempfile
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, unquote, urlparse
@@ -144,18 +147,51 @@ def _matches(host: str, domains: tuple[str, ...]) -> bool:
     return any(host == d or host.endswith("." + d) for d in domains)
 
 
-def _run(cmd: list[str], timeout: int, env: dict | None = None) -> subprocess.CompletedProcess:
+class Cancelled(Exception):
+    """The phone stopped waiting, so the work was abandoned."""
+
+
+def _run(
+    cmd: list[str],
+    timeout: int,
+    env: dict | None = None,
+    cancel: threading.Event | None = None,
+) -> subprocess.CompletedProcess:
+    """subprocess.run, plus two things it cannot do.
+
+    It stops early when `cancel` is set, so a job the phone gave up on frees
+    its download slot instead of holding it for the full timeout. And it
+    kills the whole process group, so an ffmpeg that yt-dlp started for a
+    merge does not keep running after yt-dlp itself is gone.
+    """
     merged = dict(os.environ)
     if env:
         merged.update(env)
-    return subprocess.run(
+    proc = subprocess.Popen(
         cmd,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout,
         env=merged,
-        check=False,
+        start_new_session=True,
     )
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            out, err = proc.communicate(timeout=min(1.0, max(0.0, deadline - time.monotonic())))
+            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            cancelled = cancel is not None and cancel.is_set()
+            if not cancelled and time.monotonic() < deadline:
+                continue
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            if cancelled:
+                raise Cancelled()
+            raise subprocess.TimeoutExpired(cmd, timeout)
 
 
 def _ffprobe(path: str) -> dict:
@@ -273,8 +309,9 @@ def _ytdlp_cmd(url: str, outdir: str, prefer: str, max_height: int, cookies: str
     return cmd
 
 
-def _run_ytdlp(url: str, outdir: str, prefer: str, max_height: int, cookies: str | None, timeout: int) -> tuple[list[str], str, str]:
-    proc = _run(_ytdlp_cmd(url, outdir, prefer, max_height, cookies), timeout=timeout)
+def _run_ytdlp(url: str, outdir: str, prefer: str, max_height: int, cookies: str | None, timeout: int,
+               cancel: threading.Event | None = None) -> tuple[list[str], str, str]:
+    proc = _run(_ytdlp_cmd(url, outdir, prefer, max_height, cookies), timeout=timeout, cancel=cancel)
     title = ""
     for line in (proc.stdout or "").splitlines():
         line = line.strip()
@@ -287,7 +324,8 @@ def _run_ytdlp(url: str, outdir: str, prefer: str, max_height: int, cookies: str
     return _collect(outdir), title, (proc.stderr or "").strip()
 
 
-def _run_gallerydl(url: str, outdir: str, cookies: str | None, max_items: int, timeout: int) -> tuple[list[str], str]:
+def _run_gallerydl(url: str, outdir: str, cookies: str | None, max_items: int, timeout: int,
+                   cancel: threading.Event | None = None) -> tuple[list[str], str]:
     cmd = [
         "gallery-dl",
         "--quiet",
@@ -299,11 +337,17 @@ def _run_gallerydl(url: str, outdir: str, cookies: str | None, max_items: int, t
         # to name a profile rather than a post, stop after max_items instead
         # of downloading an account.
         "--range", f"1-{max_items}",
+        # On a 429 gallery-dl otherwise sleeps 60s and retries, several
+        # times, sending nothing back meanwhile. Instagram rate-limits after
+        # a run of downloads, and that wait held a download slot for minutes
+        # per job until every later request queued behind it. 0 disables
+        # the wait, so a 429 fails at once and is reported as a rate limit.
+        "-o", "sleep-429=0",
     ]
     if cookies:
         cmd += ["--cookies", cookies]
     cmd.append(url)
-    proc = _run(cmd, timeout=timeout)
+    proc = _run(cmd, timeout=timeout, cancel=cancel)
     return _collect(outdir), (proc.stderr or "").strip()
 
 
@@ -312,7 +356,7 @@ def _run_gallerydl(url: str, outdir: str, cookies: str | None, max_items: int, t
 # --------------------------------------------------------------------------
 
 
-def _normalise_video(path: str) -> tuple[str, str]:
+def _normalise_video(path: str, cancel: threading.Event | None = None) -> tuple[str, str]:
     """Return (path, note). Re-encodes only the stream that needs it."""
     info = _ffprobe(path)
     streams = info.get("streams") or []
@@ -342,7 +386,7 @@ def _normalise_video(path: str) -> tuple[str, str]:
         cmd += ["-c:a", "copy"] if audio_ok else ["-c:a", "aac", "-b:a", "192k"]
     cmd += ["-movflags", "+faststart", target]
 
-    proc = _run(cmd, timeout=1800)
+    proc = _run(cmd, timeout=1800, cancel=cancel)
     if proc.returncode != 0 or not os.path.exists(target) or os.path.getsize(target) == 0:
         # Better to hand over the original than nothing; it may still play.
         return path, "left as-is (conversion failed)"
@@ -419,6 +463,7 @@ def resolve(
     max_items: int = 40,
     cookies_for: callable | None = None,
     timeout: int = 900,
+    cancel: threading.Event | None = None,
 ) -> ResolveResult:
     """Download the media of one shared link and make it iPhone-safe.
 
@@ -450,11 +495,11 @@ def resolve(
         os.makedirs(attempt, exist_ok=True)
         try:
             if tool == "yt-dlp":
-                files, title, err = _run_ytdlp(url, attempt, prefer, max_height, cookies, timeout)
+                files, title, err = _run_ytdlp(url, attempt, prefer, max_height, cookies, timeout, cancel)
             else:
                 if prefer == "audio":
                     continue  # gallery-dl does not do audio extraction
-                files, err = _run_gallerydl(url, attempt, cookies, max_items, timeout)
+                files, err = _run_gallerydl(url, attempt, cookies, max_items, timeout, cancel)
         except subprocess.TimeoutExpired:
             errors.append(f"{tool}: timed out after {timeout}s")
             shutil.rmtree(attempt, ignore_errors=True)
@@ -467,6 +512,10 @@ def resolve(
         if err:
             errors.append(f"{tool}: {err.splitlines()[-1][:300]}")
         shutil.rmtree(attempt, ignore_errors=True)
+        # The other extractor would ask the same site again, which only
+        # extends the limit and doubles the wait for an answer.
+        if err and _rate_limited(err):
+            break
 
     if not files:
         raise ResolveError(*_diagnose(host, errors, bool(cookies)))
@@ -479,7 +528,7 @@ def resolve(
     for path in files:
         kind = _classify(path)
         if kind == "video":
-            path, note = _normalise_video(path)
+            path, note = _normalise_video(path, cancel)
         elif kind == "image":
             path, note = _normalise_image(path)
         else:
@@ -507,6 +556,15 @@ def resolve(
     )
 
 
+def _rate_limited(text: str) -> bool:
+    """HTTP 429, or the site's own words for it."""
+    text = text.lower()
+    return any(marker in text for marker in (
+        "http error 429", "too many requests", "rate-limit", "rate limit", "ratelimit",
+        "please wait a few minutes",
+    ))
+
+
 def _diagnose(host: str, errors: list[str], had_cookies: bool) -> tuple[str, str, str]:
     """Turn extractor stderr into something worth reading on a phone."""
     blob = " ".join(errors).lower()
@@ -532,7 +590,18 @@ def _diagnose(host: str, errors: list[str], had_cookies: bool) -> tuple[str, str
             detail,
         )
 
-    if "login" in blob or "sign in" in blob or "authentication" in blob or "rate-limit" in blob or "429" in blob:
+    if _rate_limited(blob):
+        site = "Instagram" if _matches(host, ("instagram.com",)) else (
+            "Facebook" if meta else (host.removeprefix("www.") or "The site"))
+        return (
+            f"{site} is rate-limiting this server.",
+            "Too many downloads in a short time. Wait a while before the next one; "
+            "retrying straight away keeps the limit in place. If it still fails after an hour, "
+            "sign in again at /login: a flagged login can also get 429s.",
+            detail,
+        )
+
+    if "login" in blob or "sign in" in blob or "authentication" in blob:
         if meta and not had_cookies:
             return (
                 "That post needs your Instagram/Facebook login.",

@@ -38,7 +38,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from fetcher import ResolveError, resolve  # noqa: E402
+from fetcher import Cancelled, ResolveError, resolve  # noqa: E402
 from store import CookieJar, PreparedStore, load_or_create_token, read_json_body  # noqa: E402
 
 DATA_DIR = os.environ.get("GETIT_DATA", "/var/lib/get-it")
@@ -51,6 +51,9 @@ JOB_TIMEOUT = int(os.environ.get("GETIT_TIMEOUT", "900"))
 # Two at a time keeps a shared box responsive; a third request waits rather
 # than turning every download slow.
 CONCURRENCY = int(os.environ.get("GETIT_CONCURRENCY", "2"))
+# Seconds between the spaces /api/resolve sends while a download runs, so
+# the phone and the relay in front of the box never see an idle connection.
+KEEPALIVE = float(os.environ.get("GETIT_KEEPALIVE", "10"))
 
 os.makedirs(DATA_DIR, exist_ok=True)
 TOKEN = os.environ.get("GETIT_TOKEN") or load_or_create_token(os.path.join(DATA_DIR, "token"))
@@ -163,8 +166,17 @@ def page(title: str, body: str) -> bytes:
     ).encode("utf-8")
 
 
+def _outcome_line(url: str, outcome: dict, seconds: float) -> str:
+    """One journal line per resolve: what was asked, what came of it."""
+    if outcome.get("ok"):
+        kinds = ",".join(outcome.get("kinds") or [])
+        return f"resolve ok {seconds:.0f}s via {outcome.get('via')} {outcome.get('count')} {kinds} <- {url}"
+    detail = " ".join(str(outcome.get("detail") or "").split())[:400]
+    return f"resolve FAILED {seconds:.0f}s: {outcome.get('error')} <- {url}" + (f" | {detail}" if detail else "")
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "GetIt/3.0"
+    server_version = "GetIt/4.0"
     protocol_version = "HTTP/1.1"
 
     # ---------------- plumbing ----------------
@@ -243,7 +255,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
 
         if path == "/health":
-            self._json(200, {"ok": True, "service": "get-it", "version": 3, "tools": installed()})
+            self._json(200, {"ok": True, "service": "get-it", "version": 4, "keepalive": KEEPALIVE, "tools": installed()})
             return
 
         if path.startswith("/f/"):
@@ -327,13 +339,71 @@ class Handler(BaseHTTPRequestHandler):
                              "hint": "POST the link as the body, or as {\"url\": \"...\"}."})
             return
 
+        # Send the status line now and the JSON when it is ready, with a
+        # space every few seconds in between. A download plus an iOS
+        # re-encode routinely takes longer than the phone will wait on a
+        # silent connection: Shortcuts gives up with "The request timed
+        # out." while the box is still working. Leading whitespace is valid
+        # JSON, so the Shortcut parses the result exactly as before. The
+        # cost is that failures can no longer be told apart by status code;
+        # they say so in "ok" and "error", which is what the Shortcut reads.
+        base = self._base_url()
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.flush()
+
+        outcome: dict = {}
+        cancel = threading.Event()
+
+        def run() -> None:
+            started = time.monotonic()
+            try:
+                outcome.update(self._resolve_job(url, prefer, max_height, base, cancel))
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+                outcome.update({"ok": False, "error": "Server error. Check the service log."})
+            # The access line says 200 for every request now that the status
+            # goes out before the work, so the outcome is logged here.
+            sys.stderr.write(_outcome_line(url, outcome, time.monotonic() - started) + "\n")
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        while True:
+            worker.join(KEEPALIVE)
+            if not worker.is_alive():
+                break
+            try:
+                self.wfile.write(b" ")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                # The phone gave up. Stop the download so its slot is free
+                # for the retry, instead of making the retry queue behind it.
+                cancel.set()
+                return
+
+        self.wfile.write(json.dumps(outcome, indent=1).encode("utf-8"))
+        self.wfile.flush()
+
+    def _resolve_job(self, url: str, prefer: str, max_height: int, base: str,
+                     cancel: threading.Event | None = None) -> dict:
+        """Wait for a slot, download, convert. Returns the response body."""
+        cancel = cancel or threading.Event()
         workdir = STORE.workdir()
-        acquired = SLOTS.acquire(timeout=600)
+        deadline = time.monotonic() + 600
+        acquired = False
+        while not cancel.is_set() and time.monotonic() < deadline:
+            if SLOTS.acquire(timeout=1):
+                acquired = True
+                break
         if not acquired:
             shutil.rmtree(workdir, ignore_errors=True)
-            self._json(503, {"ok": False, "error": "The server is busy with other downloads.",
-                             "hint": "Try again in a moment."})
-            return
+            return {"ok": False, "error": "The server is busy with other downloads.",
+                    "hint": "Try again in a moment."}
 
         try:
             result = resolve(
@@ -344,20 +414,22 @@ class Handler(BaseHTTPRequestHandler):
                 max_items=MAX_ITEMS,
                 cookies_for=COOKIES.lookup,
                 timeout=JOB_TIMEOUT,
+                cancel=cancel,
             )
+        except Cancelled:
+            shutil.rmtree(workdir, ignore_errors=True)
+            sys.stderr.write(f"resolve cancelled, client went away: {url}\n")
+            return {"ok": False, "error": "Cancelled: the phone stopped waiting."}
         except ResolveError as err:
             shutil.rmtree(workdir, ignore_errors=True)
-            self._json(422, {"ok": False, "error": err.message, "hint": err.hint, "detail": err.detail})
-            return
+            return {"ok": False, "error": err.message, "hint": err.hint, "detail": err.detail}
         except Exception:  # noqa: BLE001
             traceback.print_exc()
             shutil.rmtree(workdir, ignore_errors=True)
-            self._json(500, {"ok": False, "error": "The downloader crashed. Check the service log."})
-            return
+            return {"ok": False, "error": "The downloader crashed. Check the service log."}
         finally:
             SLOTS.release()
 
-        base = self._base_url()
         files = []
         for item in result.files:
             token = STORE.add(item.path, item.filename, item.kind)
@@ -375,7 +447,7 @@ class Handler(BaseHTTPRequestHandler):
         notes = list(result.notes)
         notes += [f"{f['filename']}: {f['converted']}" for f in files if f["converted"]]
 
-        self._json(200, {
+        return {
             "ok": True,
             "title": result.title,
             "via": result.source,
@@ -385,7 +457,7 @@ class Handler(BaseHTTPRequestHandler):
             # Convenience for a one-file Shortcut that does not want a loop.
             "best": files[0]["url"] if files else "",
             "notes": notes,
-        })
+        }
 
     def _serve_file(self, path: str) -> None:
         parts = path.split("/", 3)
